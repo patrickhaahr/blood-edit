@@ -15,6 +15,10 @@ Write one `edit.json`. Paths in it are relative to that file. Unknown fields are
 
 Exit code 0 good, 1 problems found, 2 could not run (read `error`).
 
+## A slow voice
+
+`pace voice.mp3 -o quick.mp3 --seconds 57` makes it fit: long pauses are shortened first, then the speech is sped up at the same pitch. Seconds is words / words a minute x 60. It refuses more than 1.3 times faster. Do it before word times are taken, because every word moves.
+
 ## edit.json
 
 | Field | Meaning |

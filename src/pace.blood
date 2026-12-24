@@ -1,0 +1,157 @@
+namespace blood_edit
+
+pub struct Paced { pub voice: audio.Buffer, pub pauses: u64, pub speed: f64 }
+
+pub const FASTEST: f64 = 1.3
+
+priv const PAUSE_S: f64 = 0.2
+priv const PAUSE_KEPT: f64 = 0.2
+priv const QUIET_DB: f64 = -34.0
+priv const LEVEL_S: f64 = 0.01
+priv const JOIN_S: f64 = 0.005
+priv const GRAIN_S: f64 = 0.03
+priv const SEEK_S: f64 = 0.012
+priv const COARSE: u64 = 4
+
+pub fn quicken(voice: audio.Buffer, seconds: f64) -> Paced {
+    let (tight, pauses) = tighten(voice.samples)
+    let speed = std.f64.max(tight.len().to_f64() / 2.0 / RATE.to_f64() / seconds, 1.0)
+    let samples = if speed > 1.0 { stretch(tight, speed) } else { tight }
+    Paced { voice: audio.Buffer { sample_rate: RATE, samples }, pauses, speed }
+}
+
+priv fn quiet_steps(track: Vec<f32>) -> Vec<bool> {
+    let step = samples_of(LEVEL_S)
+    let levels: Vec<f64> = []
+    for s in 0..track.len() / 2 / step {
+        let sum: f64 = 0.0
+        for i in s * step..(s + 1) * step {
+            let v = loudest(track, i)
+            sum += v * v
+        }
+        levels.push(std.f64.sqrt(sum / step.to_f64()))
+    }
+    if levels.is_empty() { return [] }
+    let sorted = levels.clone()
+    sorted.sort()
+    let floor = sorted[(sorted.len() - 1) * 95 / 100] * ratio(QUIET_DB)
+    [v < floor for v in levels]
+}
+
+priv fn tighten(track: Vec<f32>) -> (Vec<f32>, u64) {
+    let quiet = quiet_steps(track)
+    let step = samples_of(LEVEL_S)
+    let longest = samples_of(PAUSE_S)
+    let out: Vec<f32> = Vec.with_capacity(track.len())
+    let (pauses, from, run): (u64, u64, u64) = (0, 0, 0)
+    for s in 0..quiet.len() + 1 {
+        if s < quiet.len() && quiet[s] {
+            run += 1
+            continue
+        }
+        let long = run * step
+        if long > longest {
+            let kept = longest + ((long - longest).to_f64() * PAUSE_KEPT).to_u64()
+            let start = (s - run) * step
+            join(mut out, track, from, start + kept / 2)
+            from = s * step - (kept - kept / 2)
+            pauses += 1
+        }
+        run = 0
+    }
+    join(mut out, track, from, track.len() / 2)
+    (out, pauses)
+}
+
+priv fn join(mut out: Vec<f32>, track: Vec<f32>, from: u64, to: u64) {
+    let fade = std.num.min(std.num.min(samples_of(JOIN_S), out.len() / 2), to - from)
+    let base = out.len() - fade * 2
+    for i in 0..(to - from) * 2 {
+        let v = track[from * 2 + i]
+        if i < fade * 2 {
+            let k = ((i / 2).to_f64() / fade.to_f64()).to_f32()
+            out[base + i] = out[base + i] * (1.0 - k) + v * k
+        } else {
+            out.push(v)
+        }
+    }
+}
+
+priv fn mono(track: Vec<f32>, frame: u64) -> f64 { track[frame * 2].to_f64() + track[frame * 2 + 1].to_f64() }
+
+priv fn likeness(track: Vec<f32>, a: u64, b: u64, n: u64) -> f64 {
+    let (dot, power): (f64, f64) = (0.0, 0.000_001)
+    let i: u64 = 0
+    while i < n {
+        let v = mono(track, b + i)
+        dot += mono(track, a + i) * v
+        power += v * v
+        i += COARSE
+    }
+    dot / std.f64.sqrt(power)
+}
+
+priv fn stretch(track: Vec<f32>, speed: f64) -> Vec<f32> {
+    let (grain, seek, frames) = (samples_of(GRAIN_S), samples_of(SEEK_S), track.len() / 2)
+    let hop = grain / 2
+    if frames < grain * 2 + seek * 2 { return track.clone() }
+    let out: Vec<f32> = Vec.with_capacity((track.len().to_f64() / speed).to_u64())
+    for v in track.view_of()[0..hop * 2] { out.push(v) }
+    let (last, turn): (u64, u64) = (0, 1)
+    while true {
+        let ideal = ((turn * hop).to_f64() * speed).to_u64()
+        let follow = last + hop
+        if ideal + seek + grain > frames || follow + grain > frames { break }
+        let best = std.num.max(ideal, seek) - seek
+        let top = likeness(track, follow, best, hop)
+        let at = best
+        while at < ideal + seek {
+            at += 2
+            let score = likeness(track, follow, at, hop)
+            if score > top {
+                top = score
+                best = at
+            }
+        }
+        for i in 0..hop {
+            let k = (0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / hop.to_f64())).to_f32()
+            for c in 0..2u64 { out.push(track[(follow + i) * 2 + c] * (1.0 - k) + track[(best + i) * 2 + c] * k) }
+        }
+        last = best
+        turn += 1
+    }
+    for v in track.view_of()[(last + hop) * 2..track.len()] { out.push(v) }
+    out
+}
+
+priv fn hum(seconds: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..samples_of(seconds) {
+        let v = (0.5 * std.f64.sin(i.to_f64() * 220.0 * std.f64.TAU / RATE.to_f64())).to_f32()
+        out.push(v)
+        out.push(v)
+    }
+    out
+}
+
+priv fn crossings(track: Vec<f32>) -> f64 {
+    let n: u64 = 0
+    for i in 1..track.len() / 2 { if track[i * 2 - 2] < 0.0 && track[i * 2] >= 0.0 { n += 1 } }
+    n.to_f64() / (track.len() / 2).to_f64() * RATE.to_f64()
+}
+
+test "speech gets shorter at the same pitch" {
+    let quick = quicken(audio.Buffer { sample_rate: RATE, samples: hum(4.0) }, 3.2)
+    assert (quick.voice.samples.len().to_f64() / 2.0 / RATE.to_f64() - 3.2).abs() < 0.05
+    assert (crossings(quick.voice.samples) - 220.0).abs() < 3.0
+    assert quick.pauses == 0 && (quick.speed - 1.25).abs() < 0.001
+}
+
+test "a long pause shrinks before the speech is sped up" {
+    let track = hum(1.0)
+    track.append_move(Vec.filled(samples_of(1.2) * 2, 0.0))
+    track.append_move(hum(1.0))
+    let paced = quicken(audio.Buffer { sample_rate: RATE, samples: track }, 2.5)
+    assert paced.pauses == 1 && paced.speed == 1.0
+    assert (paced.voice.samples.len().to_f64() / 2.0 / RATE.to_f64() - 2.4).abs() < 0.03
+}

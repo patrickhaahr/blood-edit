@@ -18,6 +18,7 @@ A film editor for agents, in Blood. What it does and every field: `.agents/skill
 | `captions.blood` | Words to lines, and their animation |
 | `picture.blood` | Clips to frames, joins, grade, YUV |
 | `sound.blood` | Mix, ducking, compression, buried lines |
+| `pace.blood` | Shorter pauses and faster speech at the same pitch |
 | `film.blood` | One frame from all layers; the render loop |
 | `review.blood` | Every fault |
 | `ffmpeg.blood` | The only place FFmpeg is called |

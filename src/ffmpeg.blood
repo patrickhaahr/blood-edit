@@ -28,6 +28,13 @@ pub fn read_audio(path: str) -> audio.Buffer needs { std.sys.Process } fails { B
     audio.Buffer { sample_rate: RATE, samples }
 }
 
+pub fn write_audio(path: str, sound: audio.Buffer) needs { std.sys.Fs, std.sys.Process } fails { BadInput, std.sys.IoError } {
+    let wav = "$path.wav"
+    audio.write_wav(wav, sound) catch { _ => fail BadInput { message: "$wav cannot be written" } }
+    let _ = ffmpeg_bytes(["-i", wav.clone(), "-q:a", "2", path.clone()])?
+    std.sys.Fs.remove(wav)?
+}
+
 pub fn extract_frames(movie: str, clip: Clip, size: Size, fps: u64, into: str)
     needs { std.sys.Process, std.sys.Fs } fails { BadInput, std.sys.IoError } {
     if std.sys.Fs.exists(into)? { return }

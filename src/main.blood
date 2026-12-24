@@ -34,6 +34,12 @@ priv enum Verb {
         @cli.Command(positional: true) edit: str,
         @cli.Command(positional: true) movie: str,
     },
+    @cli.Command(help: "Speak faster at the same pitch: long pauses go first, then the rest is sped up")
+    Pace {
+        @cli.Command(positional: true) voice: str,
+        @cli.Command(short: "o", help: "MP3 or WAV to write") out: str,
+        @cli.Command(help: "How long it may last") seconds: f64,
+    },
     @cli.Command(help: "How open a mouth is per frame of a voice recording, 0 to 1")
     Mouth {
         @cli.Command(positional: true) voice: str,
@@ -58,6 +64,9 @@ priv struct Failed { ok: bool = false, error: str }
 
 @derive(std.Json)
 priv struct Mouth { fps: u64, open: Vec<f64> }
+
+@derive(std.Json)
+priv struct Pace { ok: bool = true, wrote: str, seconds: f64, pauses_shortened: u64, speed: f64 }
 
 priv const COLUMNS: u64 = 8
 priv const TILE_W: u64 = 216
@@ -112,6 +121,14 @@ priv fn perform(verb: Verb) -> u8
             let film = Film.open(edit)?
             let (_, problems) = film.sound()?
             judge(film, movie, problems)?
+        },
+        .Pace { voice, out, seconds } => {
+            if seconds <= 0.0 { bad("--seconds must be above 0")? }
+            let paced = quicken(read_audio(voice)?, seconds)
+            if paced.speed > FASTEST { bad("$seconds s needs the speech ${paced.speed} times faster, above $FASTEST it sounds wrong; shorten the script")? }
+            write_audio(out, paced.voice)?
+            say(Pace { wrote: out.clone(), seconds: paced.voice.frames().to_f64() / RATE.to_f64(), pauses_shortened: paced.pauses, speed: paced.speed })?
+            0
         },
         .Mouth { voice, fps } => {
             if fps == 0 { bad("--fps must be at least 1")? }

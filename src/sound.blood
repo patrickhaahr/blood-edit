@@ -13,7 +13,7 @@ pub fn ratio(db: f64) -> f64 { std.f64.pow(10.0, db / 20.0) }
 
 pub fn decibels(level: f64) -> f64 { 20.0 * std.f64.log10(std.f64.max(level, 0.000_001)) }
 
-priv fn samples_of(seconds: f64) -> u64 { (seconds * RATE.to_f64()).round().to_u64() }
+pub fn samples_of(seconds: f64) -> u64 { (seconds * RATE.to_f64()).round().to_u64() }
 
 priv fn peak(samples: [f32]) -> f64 {
     let top: f32 = 0.0
@@ -73,7 +73,7 @@ priv fn ducking(voice: Vec<f32>) -> Vec<f32> {
     out
 }
 
-priv fn loudest(track: Vec<f32>, frame: u64) -> f64 { std.f32.max(track[frame * 2].abs(), track[frame * 2 + 1].abs()).to_f64() }
+pub fn loudest(track: Vec<f32>, frame: u64) -> f64 { std.f32.max(track[frame * 2].abs(), track[frame * 2 + 1].abs()).to_f64() }
 
 pub fn Stems.lay(s: Sound, sounds: Map<str, audio.Buffer>, seconds: f64) -> Stems {
     let n = samples_of(seconds) * 2
