@@ -10,6 +10,7 @@ blood-edit sound  edit.json -o mix.wav           # the mastered sound alone
 blood-edit render edit.json -o film.mp4          # the film, then its review
 blood-edit review edit.json film.mp4             # measure a finished film
 blood-edit mouth  voice.mp3 --fps 12             # mouth openness for lip sync
+blood-edit pace   voice.mp3 -o quick.mp3 --seconds 57   # faster speech at the same pitch
 ```
 
 Every command prints one JSON object. Exit code 0 is good, 1 means problems were found, 2 means it could not run.
