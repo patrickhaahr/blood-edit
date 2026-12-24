@@ -1,0 +1,165 @@
+namespace blood_edit
+
+priv enum Look { Picture(svg.Canvas), Words(Letters) }
+
+priv struct Placed { look: Look, w: f64, plan: Graphic }
+
+pub struct Film {
+    pub project: Project
+    pub dir: str
+    pub timeline: Timeline
+    pub subtitles: Option<Subtitles>
+    priv graphics: Vec<Placed>
+    priv toner: Toner
+}
+
+priv const ENTER_S: f64 = 0.3
+priv const LEAVE_S: f64 = 0.2
+priv const RISE_PX: f64 = 60.0
+priv const UNDRAWN: [str; 6] = ["<text", "stroke-dasharray", "<filter", "clip-path", "<radialGradient", "<image"]
+priv const BATCH: u64 = 64
+
+pub fn picture_of(path: str) -> image.Image needs { std.sys.Fs } fails { BadInput } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail BadInput { message: "$path: $kind" } }
+    try { image.decode(bytes, image.Caps {})? } catch { _ => fail BadInput { message: "$path is not a readable picture" } }
+}
+
+pub fn face_of(path: str) -> Face needs { std.sys.Fs } fails { BadInput } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail BadInput { message: "$path: $kind" } }
+    try { Face.parse(move bytes)? } catch { BadInput { message } => fail BadInput { message: "$path: $message" } }
+}
+
+priv fn drawing_of(path: str, width: Option<f64>) -> svg.Canvas needs { std.sys.Fs } fails { BadInput } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail BadInput { message: "$path: $kind" } }
+    let source = std.text.from_utf8_lossy(bytes)
+    for feature in UNDRAWN { if source.contains(feature) { bad("$path uses $feature, which is not drawn; use shapes, or a graphic of kind text")? } }
+    try {
+        let own = svg.probe_svg_viewport(bytes, 0, 0)?
+        let w = width ?? own.ref_w
+        let made = svg.render(bytes, w.round().to_u64(), (own.ref_h * w / own.ref_w).round().to_u64())?
+        canvas_from(image.Image { w: made.width.to_u32(), h: made.height.to_u32(), pixels: made.pixels })
+    } catch { e => fail BadInput { message: "$path: ${svg.error_message(e)}" } }
+}
+
+priv fn photo_of(path: str, width: Option<f64>) -> svg.Canvas needs { std.sys.Fs } fails { BadInput } {
+    let source = picture_of(path)?
+    let .Some(w) = width else { return canvas_from(move source) }
+    let h = source.h.to_f64() * w / source.w.to_f64()
+    let sized = image.resample(source, w.round().to_u32(), h.round().to_u32(), .Lanczos) catch { _ => fail BadInput { message: "$path: width $w is not possible" } }
+    canvas_from(move sized)
+}
+
+priv fn place(plan: Graphic, dir: str) -> Placed needs { std.sys.Fs } fails { BadInput } {
+    let look: Look = match plan.show {
+        .Image { src } => .Picture(photo_of(local(dir, src), plan.width)?),
+        .Svg { src } => .Picture(drawing_of(local(dir, src), plan.width)?),
+        .Text { text, font, size, ink } => .Words(Letters.new(face_of(local(dir, font))?, text, size, ink)?),
+    }
+    let w = match look { .Picture(c) => c.width.to_f64(), .Words(l) => l.width }
+    Placed { look, w, plan: plan.clone() }
+}
+
+priv fn overshoot(k: f64) -> f64 { if k < 0.6 { std.f64.lerp(0.6, 1.08, k / 0.6) } else { std.f64.lerp(1.08, 1.0, (k - 0.6) / 0.4) } }
+
+priv fn Placed.draw(g: Placed, mut canvas: svg.Canvas, t: f64, mut sc: svg.RasterScratch) {
+    let p = g.plan
+    if t < p.from || t >= p.to { return }
+    let into = std.f64.min(1.0, (t - p.from) / ENTER_S)
+    let left = std.f64.min(1.0, (p.to - t) / LEAVE_S)
+    let (opacity, scale, y): (f64, f64, f64) = (1.0, 1.0, p.y)
+    if !(p.enter is .Cut) { opacity = std.f64.min(1.0, into * 2.5) }
+    if p.enter is .Pop { scale = overshoot(into) }
+    if p.enter is .Rise { y += RISE_PX * std.f64.pow(1.0 - into, 3.0) }
+    if !(p.leave is .Cut) { opacity = std.f64.min(opacity, left) }
+    if p.leave is .Pop { scale = scale * std.f64.lerp(0.7, 1.0, left) }
+    if p.leave is .Rise { y -= RISE_PX * std.f64.pow(1.0 - left, 2.0) }
+    let at = svg.tf_mul(svg.tf_translate(p.x, y), svg.tf_mul(svg.tf_rotate_deg(p.angle), svg.tf_scale(scale, scale)))
+    match g.look {
+        .Picture(c) => draw_canvas(mut canvas, c, svg.tf_mul(at, svg.tf_translate(c.width.to_f64() / -2.0, c.height.to_f64() / -2.0)), opacity),
+        .Words(l) => l.draw(mut canvas, svg.tf_mul(at, svg.tf_translate(l.width / -2.0, cap_drop(p.show))), opacity, mut sc),
+    }
+}
+
+priv fn cap_drop(show: Art) -> f64 { match show { .Text { size, .. } => size * 0.35, _ => 0.0 } }
+
+pub fn Film.open(path: str) -> Film needs { std.sys.Fs, std.sys.Process } fails { BadInput, std.sys.IoError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail BadInput { message: "$path: $kind" },
+        std.Malformed { .. } => fail BadInput { message: "$path is not text" },
+    }
+    let project = Project.parse(text)?
+    let dir = std.path.parent(path) ?? "."
+    let timeline = Timeline.open(project, dir)?
+    let graphics: Vec<Placed> = []
+    for g in project.graphics { graphics.push(place(g, dir)?) }
+    let subtitles: Option<Subtitles> = .None
+    if project.captions is .Some(c) {
+        let transcript = std.sys.Fs.read_text(local(dir, c.words)) catch { _ => fail BadInput { message: "${c.words} cannot be read" } }
+        subtitles = .Some(Subtitles.new(c, face_of(local(dir, c.font))?, transcript)?)
+    }
+    Film { toner: Toner.new(project.grade), project, dir, timeline, graphics, subtitles }
+}
+
+pub fn Film.seconds(f: Film) -> f64 { seconds_of(f.timeline.frames, f.project.fps) }
+
+priv fn position(files: Vec<str>, file: str) -> u64 { files.find_index({ f => f == file }) ?? 0 }
+
+priv fn Film.draw(f: Film, frame: u64, files: Vec<str>, loaded: Vec<svg.Canvas>) -> svg.Canvas {
+    let t = seconds_of(frame, f.project.fps)
+    let pull = f.timeline.pull(frame)
+    let now: view svg.Canvas = loaded[position(files, pull.file)]
+    let before = if pull.before is .Some(b) { loaded.get_view(position(files, b)) } else { Option<view svg.Canvas>.None }
+    let canvas = f.timeline.shots[pull.shot].show(pull.local, f.project.size, now, before)
+    f.toner.apply(mut canvas)
+    let sc = svg.raster_scratch_new(canvas.width, canvas.height)
+    for g in f.graphics { g.draw(mut canvas, t, mut sc) }
+    if f.subtitles is .Some(s) { s.draw(mut canvas, t, mut sc) }
+    canvas
+}
+
+pub fn Film.load(f: Film, file: str) -> svg.Canvas needs { std.sys.Fs } fails { BadInput } {
+    try { cover(picture_of(file)?, f.project.size.w, f.project.size.h)? } catch {
+        BadInput { message } => fail BadInput { message },
+        _ => fail BadInput { message: "$file cannot be resized" },
+    }
+}
+
+pub fn Film.canvases(f: Film, frames: Vec<u64>) -> Vec<svg.Canvas>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { BadInput } {
+    let files: Vec<str> = []
+    for frame in frames {
+        let pull = f.timeline.pull(frame)
+        if !files.contains(pull.file) { files.push(pull.file.clone()) }
+        if pull.before is .Some(b) && !files.contains(b) { files.push(b.clone()) }
+    }
+    let read = std.tasks.par_map_dynamic(files, 1) { file => try f.load(file) }
+    let loaded: Vec<svg.Canvas> = Vec.with_capacity(files.len())
+    for r in move read { loaded.push(r?) }
+    std.tasks.par_map_dynamic(frames, 1) { frame => f.draw(frame, files, loaded) }
+}
+
+pub fn Film.write(f: Film, sound: audio.Buffer, out: str)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { BadInput, std.sys.IoError } {
+    let wav = "$out.wav"
+    audio.write_wav(wav, sound) catch { _ => fail BadInput { message: "$wav cannot be written" } }
+    let pipe = encoder(f.project.size, f.project.fps, wav, out)?
+    let fed = try f.feed(mut pipe)
+    let done = std.sys.PipeChild.close(move pipe)?
+    std.sys.Fs.remove(wav)?
+    if !(done.status is .Code(0)) { bad("ffmpeg: ${done.stderr.trim()}")? }
+    fed?
+}
+
+priv fn Film.feed(f: Film, mut pipe: std.sys.PipeChild)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { BadInput } {
+    let next: u64 = 0
+    while next < f.timeline.frames {
+        let frames: Vec<u64> = []
+        for i in next..std.num.min(next + BATCH, f.timeline.frames) { frames.push(i) }
+        let canvases = f.canvases(frames)?
+        for raw in std.tasks.par_map_dynamic(frames, 1, { frame => yuv420(canvases[frame - next], f.project.grade.grain, frame) }) {
+            pipe.write_all(raw) catch { std.sys.IoError { kind, .. } => fail BadInput { message: "ffmpeg stopped taking frames: $kind" } }
+        }
+        next += frames.len()
+    }
+}

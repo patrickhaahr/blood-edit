@@ -1,0 +1,12 @@
+Package {
+    name: "blood_edit"
+    version: "0.1.0"
+    entry: "blood_edit.main"
+    toolchain: "0.0.21"
+    src: "src"
+    deps: [
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "audio", source: .Blood, caps: [.Fs] }
+    ]
+}

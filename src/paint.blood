@@ -1,0 +1,147 @@
+namespace blood_edit
+
+pub struct Letters {
+    pub width: f64
+    priv fill: svg.PathBuf
+    priv edge: Option<svg.PathBuf>
+    priv fill_color: u32
+    priv edge_color: u32
+    priv shadow_px: f64
+}
+
+priv const SHADOW_OPACITY: f64 = 0.45
+
+pub fn color_of(css: str) -> svg.Rgba8 fails { BadInput } {
+    let bytes = std.bytes.of_str(css)
+    let .Some(color) = svg.parse_color(bytes, svg.Span { start: 0, end: bytes.len() }) else { fail BadInput { message: "$css is not a color" } }
+    color
+}
+
+pub fn Letters.new(face: Face, text: str, size: f64, ink: Ink) -> Letters fails { BadInput } {
+    let missing = face.missing(text)
+    if !missing.is_empty() { bad("the font has no glyph for: $missing")? }
+    let run = face.set(text, size)
+    let edge: Option<svg.PathBuf> = if ink.outline_px > 0.0 {
+        let out = svg.path_buf_new(run.path.cmds.len() * 4)
+        let style = svg.StrokeStyle { width: ink.outline_px * 2.0, cap: .Round, join: .Round, miter_limit: 4.0 }
+        let scratch = svg.stroke_scratch_new()
+        svg.expand_stroke(run.path, style, 0.05, mut scratch, mut out)
+        .Some(out)
+    } else {
+        .None
+    }
+    Letters {
+        width: run.width, fill: run.path, edge,
+        fill_color: svg.pack_premul_rgba(color_of(ink.fill)?),
+        edge_color: svg.pack_premul_rgba(color_of(ink.outline)?),
+        shadow_px: ink.shadow_px,
+    }
+}
+
+pub fn Letters.draw(l: Letters, mut canvas: svg.Canvas, tf: svg.Transform, opacity: f64, mut sc: svg.RasterScratch) {
+    if l.shadow_px > 0.0 {
+        let below = svg.tf_mul(svg.tf_translate(l.shadow_px, l.shadow_px), tf)
+        let shade = svg.pack_premul(svg.rgba_black(), SHADOW_OPACITY * opacity)
+        match l.edge {
+            .Some(edge) => svg.raster_fill_solid(mut canvas, edge, below, .NonZero, shade, mut sc),
+            .None => svg.raster_fill_solid(mut canvas, l.fill, below, .NonZero, shade, mut sc),
+        }
+    }
+    if l.edge is .Some(edge) { svg.raster_fill_solid(mut canvas, edge, tf, .NonZero, fade(l.edge_color, opacity), mut sc) }
+    svg.raster_fill_solid(mut canvas, l.fill, tf, .NonZero, fade(l.fill_color, opacity), mut sc)
+}
+
+priv fn fade(color: u32, opacity: f64) -> u32 {
+    svg.pack_premul(svg.rgba(color.to_u8(), (color >> 8).to_u8(), (color >> 16).to_u8(), 255), opacity)
+}
+
+pub fn canvas_from(move source: image.Image) -> svg.Canvas {
+    let pixels = move source.pixels
+    premultiply(mut pixels)
+    svg.Canvas { width: source.w.to_u64(), height: source.h.to_u64(), pixels }
+}
+
+@overflow(wrap)
+priv fn premultiply(mut pixels: Vec<u8>) {
+    let n = pixels.len() / 4
+    let px = pixels.slice_mut(0, n * 4)
+    for i in 0..n {
+        let a = px[i * 4 + 3].to_u32()
+        if a == 255 { continue }
+        for c in 0..3u64 { px[i * 4 + c] = ((px[i * 4 + c].to_u32() * a + 127) / 255).to_u8() }
+    }
+}
+
+pub fn cover(move source: image.Image, w: u64, h: u64) -> svg.Canvas fails { image.Error } {
+    if source.w.to_u64() == w && source.h.to_u64() == h { return canvas_from(move source) }
+    let scale = std.f64.max(w.to_f64() / source.w.to_f64(), h.to_f64() / source.h.to_f64())
+    let (tall, wide) = ((h.to_f64() / scale).round().to_u64(), (w.to_f64() / scale).round().to_u64())
+    let (x0, y0) = ((source.w.to_u64() - wide) / 2, (source.h.to_u64() - tall) / 2)
+    let cut: Vec<u8> = Vec.with_capacity(wide * tall * 4)
+    for y in 0..tall {
+        let at = ((y0 + y) * source.w.to_u64() + x0) * 4
+        cut.push_bytes(source.pixels.view_of()[at..at + wide * 4])
+    }
+    canvas_from(image.resample(image.Image { w: wide.to_u32(), h: tall.to_u32(), pixels: cut }, w.to_u32(), h.to_u32(), .Lanczos)?)
+}
+
+pub fn draw_canvas(mut dst: svg.Canvas, src: svg.Canvas, tf: svg.Transform, opacity: f64) {
+    let .Some(back) = tf.invert() else { return }
+    let (w, h) = (src.width.to_f64(), src.height.to_f64())
+    let box = svg.bbox_empty()
+    let corners: [svg.Pt; 4] = [svg.Pt { x: 0.0, y: 0.0 }, svg.Pt { x: w, y: 0.0 }, svg.Pt { x: 0.0, y: h }, svg.Pt { x: w, y: h }]
+    for corner in corners {
+        let p = tf.apply(corner.x, corner.y)
+        svg.bbox_include(mut box, p.x, p.y)
+    }
+    let x0 = (box.min_x - 1.0).to_u64()
+    let x1 = std.num.min((box.max_x + 2.0).to_u64(), dst.width)
+    let y0 = (box.min_y - 1.0).to_u64()
+    let y1 = std.num.min((box.max_y + 2.0).to_u64(), dst.height)
+    let strength = (opacity * 256.0).to_u32()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = back.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
+            if p.x > -0.5 && p.y > -0.5 && p.x < w + 0.5 && p.y < h + 0.5 {
+                blend_sample(mut dst, (y * dst.width + x) * 4, src, p.x - 0.5, p.y - 0.5, strength)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn blend_sample(mut dst: svg.Canvas, at: u64, src: svg.Canvas, x: f64, y: f64, strength: u32) {
+    let (left, top) = (x.floor(), y.floor())
+    let fx = ((x - left) * 256.0).to_u32()
+    let fy = ((y - top) * 256.0).to_u32()
+    let (ix, iy) = (left.to_i64(), top.to_i64())
+    let sum: [u32; 4] = [0, 0, 0, 0]
+    for corner in 0..4u64 {
+        let (cx, cy) = (ix + (corner % 2).to_i64(), iy + (corner / 2).to_i64())
+        if cx < 0 || cy < 0 || cx >= src.width.to_i64() || cy >= src.height.to_i64() { continue }
+        let weight = (if corner % 2 == 0 { 256 - fx } else { fx }) * (if corner / 2 == 0 { 256 - fy } else { fy })
+        let from = (cy.to_u64() * src.width + cx.to_u64()) * 4
+        for c in 0..4u64 { sum[c] += src.pixels[from + c].to_u32() * weight }
+    }
+    let alpha = ((sum[3] >> 16) * strength) >> 8
+    for c in 0..4u64 {
+        let over = ((sum[c] >> 16) * strength) >> 8
+        let under = dst.pixels[at + c].to_u32()
+        dst.pixels[at + c] = std.num.min(over + (under * (255 - alpha) + 127) / 255, 255).to_u8()
+    }
+}
+
+test "colors are read as hex or refused" {
+    assert color_of("#FFC34F")?.g == 0xC3
+    assert (try color_of("golden-ish")).is_err()
+}
+
+test "a half transparent picture blends over the canvas" {
+    let dst = svg.canvas_try_new(4, 4)?
+    svg.canvas_clear(mut dst, svg.pack_premul(svg.rgba(0, 0, 0, 255), 1.0))
+    let src = svg.canvas_try_new(4, 4)?
+    svg.canvas_clear(mut src, svg.pack_premul(svg.rgba(200, 100, 0, 255), 1.0))
+    draw_canvas(mut dst, src, svg.tf_identity(), 0.5)
+    let middle = (4 + 1) * 4
+    assert dst.pixels[middle] == 100 && dst.pixels[middle + 1] == 50 && dst.pixels[middle + 3] == 255
+}

@@ -1,0 +1,174 @@
+namespace blood_edit
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Project {
+    pub size: Size = Size {}
+    pub fps: u64 = 30
+    pub picture: Vec<Clip>
+    pub grade: Grade = Grade {}
+    pub graphics: Vec<Graphic> = []
+    pub captions: Option<Captions> = .None
+    pub sound: Option<Sound> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Clip {
+    pub src: str
+    pub from: f64 = 0.0
+    pub to: Option<f64> = .None
+    pub hold: f64 = 0.0
+    pub zoom: Zoom = Zoom {}
+    pub enter: Join = .Cut
+    pub enter_s: f64 = 0.3
+}
+
+@derive(std.Json, Copy, Eq)
+@std.Json(deny_unknown_fields: true)
+pub struct Size { pub w: u64 = 1080, pub h: u64 = 1920 }
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields: true)
+pub struct Zoom { pub from: f64 = 1.0, pub to: f64 = 1.0 }
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+pub enum Join { Cut, Fade, Slide }
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields: true)
+pub struct Grade {
+    pub gamma: f64 = 1.0
+    pub contrast: f64 = 1.0
+    pub saturation: f64 = 1.0
+    pub grain: f64 = 0.0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Graphic {
+    pub show: Art
+    pub from: f64
+    pub to: f64
+    pub x: f64
+    pub y: f64
+    pub width: Option<f64> = .None
+    pub angle: f64 = 0.0
+    pub enter: Move = .Pop
+    pub leave: Move = .Fade
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields: true)
+pub enum Art {
+    Image { src: str },
+    Svg { src: str },
+    Text {
+        text: str,
+        font: str,
+        size: f64,
+        @std.Json(default: true)
+        ink: Ink,
+    },
+}
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+pub enum Move { Cut, Fade, Pop, Rise }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Ink {
+    pub fill: str = "#FFFFFF"
+    pub outline: str = "#000000"
+    pub outline_px: f64 = 0.0
+    pub shadow_px: f64 = 0.0
+}
+
+impl Default for Ink {
+    fn default() -> Ink { Ink {} }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Captions {
+    pub words: str
+    pub font: str
+    pub size: f64
+    pub ink: Ink = Ink {}
+    pub y: Vec<Height>
+    pub line_chars: u64 = 21
+    pub highlight: Vec<str> = []
+    pub highlight_fill: str = "#FFC34F"
+    pub rewrite: Vec<Rewrite> = []
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields: true)
+pub struct Height { pub from: f64, pub y: f64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Rewrite { pub spoken: str, pub written: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Sound {
+    pub voice: Option<str> = .None
+    pub music: Option<Music> = .None
+    pub effects: Vec<Effect> = []
+    pub loudness: f64 = -14.0
+    pub peak: f64 = -1.5
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Music {
+    pub src: str
+    pub db: f64 = -8.0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Effect {
+    pub src: str
+    pub at: f64
+    pub db: f64 = -12.0
+    pub align: Align = .Hit
+}
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+pub enum Align { Hit, Start }
+
+pub struct BadInput { pub message: str }
+
+pub fn bad(move message: str) fails { BadInput } { fail BadInput { message } }
+
+pub fn Project.parse(text: str) -> Project fails { BadInput } {
+    let p = try { std.json.decode<Project>(text)? } catch { e => fail BadInput { message: e.format_in(std.bytes.of_str(text)) } }
+    if p.fps == 0 || p.fps > 120 { bad("fps must be between 1 and 120")? }
+    if p.size.w < 2 || p.size.h < 2 || p.size.w % 2 == 1 || p.size.h % 2 == 1 { bad("size must be even numbers of pixels")? }
+    if p.picture.is_empty() { bad("picture needs at least one clip")? }
+    p
+}
+
+pub fn frames_of(seconds: f64, fps: u64) -> u64 { (seconds * fps.to_f64()).round().to_u64() }
+
+pub fn seconds_of(frame: u64, fps: u64) -> f64 { frame.to_f64() / fps.to_f64() }
+
+test "a minimal project fills in the defaults" {
+    let p = Project.parse(r#"{"picture":[{"src":"a"}]}"#)?
+    assert p.size.w == 1080 && p.fps == 30 && p.picture[0].zoom.to == 1.0
+}
+
+test "a misspelled field is refused by name" {
+    let said = try { let _ = Project.parse(r#"{"picture":[{"src":"a","hodl":2}]}"#)?; "" } catch { BadInput { message } => message }
+    assert said.contains("hodl")
+}
+
+test "art is chosen by kind" {
+    let p = Project.parse(r##"{"picture":[{"src":"a"}],"graphics":[{"show":{"kind":"text","text":"1899","font":"f.ttf","size":90},"from":0,"to":1,"x":1,"y":2}]}"##)?
+    assert p.graphics[0].show is .Text { .. }
+}

@@ -1,0 +1,207 @@
+namespace blood_edit
+
+pub struct Stems { pub voice: Vec<f32>, pub music: Vec<f32>, pub effects: Vec<f32> }
+
+priv const VOICE_PEAK_DB: f64 = -3.0
+priv const DUCK_DEPTH: f64 = 0.5
+priv const DUCK_LEVEL: f64 = 0.07
+priv const DUCK_WINDOW_S: f64 = 0.3
+priv const MUSIC_FADE_S: f64 = 1.2
+priv const EFFECT_FADE_S: f64 = 0.08
+
+pub fn ratio(db: f64) -> f64 { std.f64.pow(10.0, db / 20.0) }
+
+pub fn decibels(level: f64) -> f64 { 20.0 * std.f64.log10(std.f64.max(level, 0.000_001)) }
+
+priv fn samples_of(seconds: f64) -> u64 { (seconds * RATE.to_f64()).round().to_u64() }
+
+priv fn peak(samples: [f32]) -> f64 {
+    let top: f32 = 0.0
+    for v in samples { if v.abs() > top { top = v.abs() } }
+    std.f64.max(top.to_f64(), 0.000_001)
+}
+
+pub fn sound_files(s: Sound) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.voice is .Some(v) { out.push(v.clone()) }
+    if s.music is .Some(m) { out.push(m.src.clone()) }
+    for e in s.effects { if !out.contains(e.src) { out.push(e.src.clone()) } }
+    out
+}
+
+priv fn read_named(file: str, dir: str) -> audio.Buffer needs { std.sys.Process } fails { BadInput } {
+    try { read_audio(local(dir, file))? } catch {
+        BadInput { message } => fail BadInput { message: "$file: $message" },
+        std.sys.IoError { kind, .. } => fail BadInput { message: "$file: $kind" },
+    }
+}
+
+pub fn read_sounds(files: Vec<str>, dir: str) -> Map<str, audio.Buffer>
+    needs { std.sys.Process, std.tasks.Tasks } fails { BadInput } {
+    let read = std.tasks.par_map(files) { f => try read_named(f, dir) }
+    let out: Map<str, audio.Buffer> = Map.new()
+    for i in 0..files.len() { out.insert(files[i].clone(), read[i].clone()?) }
+    out
+}
+
+priv fn lay(mut track: Vec<f32>, clip: [f32], start: i64, gain: f64, fade_s: f64) {
+    let frames = clip.len() / 2
+    let tail = std.num.min(samples_of(fade_s), frames)
+    for i in 0..frames {
+        let at = start + i.to_i64()
+        if at < 0 || at.to_u64() * 2 + 1 >= track.len() { continue }
+        let left = frames - i
+        let fade = if left <= tail && tail > 0 { left.to_f64() / tail.to_f64() } else { 1.0 }
+        let g = (gain * fade).to_f32()
+        for c in 0..2u64 { track[at.to_u64() * 2 + c] += clip[i * 2 + c] * g }
+    }
+}
+
+priv fn ducking(voice: Vec<f32>) -> Vec<f32> {
+    let frames = voice.len() / 2
+    let window = samples_of(DUCK_WINDOW_S)
+    let sum: f64 = 0.0
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames + window / 2 {
+        if i < frames { sum += loudest(voice, i) }
+        if i >= window { sum -= loudest(voice, i - window) }
+        if i >= window / 2 {
+            let share = std.f64.clamp(sum / window.to_f64() / DUCK_LEVEL, 0.0, 1.0)
+            out.push((1.0 - DUCK_DEPTH * share).to_f32())
+        }
+    }
+    out
+}
+
+priv fn loudest(track: Vec<f32>, frame: u64) -> f64 { std.f32.max(track[frame * 2].abs(), track[frame * 2 + 1].abs()).to_f64() }
+
+pub fn Stems.lay(s: Sound, sounds: Map<str, audio.Buffer>, seconds: f64) -> Stems {
+    let n = samples_of(seconds) * 2
+    let out = Stems { voice: Vec.filled(n, 0.0), music: Vec.filled(n, 0.0), effects: Vec.filled(n, 0.0) }
+    if s.voice is .Some(v) && sounds.get_view(v) is .Some(clip) {
+        lay(mut out.voice, clip.samples, 0, ratio(VOICE_PEAK_DB) / peak(clip.samples), 0.0)
+    }
+    if s.music is .Some(m) && sounds.get_view(m.src) is .Some(clip) {
+        let len = std.num.min(clip.samples.len(), n)
+        let bed = clip.samples.view_of()[0..len]
+        lay(mut out.music, bed, 0, ratio(m.db) / peak(bed), MUSIC_FADE_S)
+        let duck = ducking(out.voice)
+        for i in 0..n { out.music[i] = out.music[i] * duck[i / 2] }
+    }
+    for e in s.effects {
+        if sounds.get_view(e.src) is .Some(clip) {
+            let lead = if e.align is .Hit { clip.onset_frame() } else { 0 }
+            lay(mut out.effects, clip.samples, samples_of(e.at).to_i64() - lead.to_i64(), ratio(e.db) / peak(clip.samples), EFFECT_FADE_S)
+        }
+    }
+    out
+}
+
+priv const THRESHOLD_DB: f64 = -20.0
+priv const COMPRESSION: f64 = 2.2
+priv const ATTACK_S: f64 = 0.008
+priv const RELEASE_S: f64 = 0.18
+
+priv fn compress(mut track: Vec<f32>) {
+    let rate = RATE.to_f64()
+    let (rise, fall) = (std.f64.exp(-1.0 / (ATTACK_S * rate)), std.f64.exp(-1.0 / (RELEASE_S * rate)))
+    let power: f64 = 0.0
+    for i in 0..track.len() / 2 {
+        let v = loudest(track, i)
+        let now = v * v
+        let keep = if now > power { rise } else { fall }
+        power = now + (power - now) * keep
+        let over = decibels(std.f64.sqrt(power)) - THRESHOLD_DB
+        if over > 0.0 {
+            let g = ratio(over / COMPRESSION - over).to_f32()
+            track[i * 2] = track[i * 2] * g
+            track[i * 2 + 1] = track[i * 2 + 1] * g
+        }
+    }
+}
+
+pub fn Stems.master(s: Stems, loudness: f64, ceiling: f64) -> audio.Buffer {
+    let track: Vec<f32> = Vec.with_capacity(s.voice.len())
+    for i in 0..s.voice.len() { track.push(s.voice[i] + s.music[i] + s.effects[i]) }
+    compress(mut track)
+    audio.master_buffer_lufs(audio.Buffer { sample_rate: RATE, samples: track }, loudness.to_f32(), ceiling.to_f32())
+}
+
+pub struct Buried { pub at: f64, pub text: str, pub margin_db: f64 }
+
+priv const CLEAR_MARGIN_DB: f64 = -5.0
+priv const RUMBLE_HZ: f64 = 300.0
+
+priv fn speech_band(track: Vec<f32>, frame: u64, mut low: f64) -> f64 {
+    let v = (track[frame * 2].to_f64() + track[frame * 2 + 1].to_f64()) / 2.0
+    low += (v - low) * RUMBLE_HZ * std.f64.TAU / RATE.to_f64()
+    v - low
+}
+
+pub fn Stems.buried(s: Stems, lines: Vec<CaptionLine>) -> Vec<Buried> {
+    let out: Vec<Buried> = []
+    for l in lines {
+        let (voice, rest): (f64, f64) = (0.0, 0.0)
+        let (low_v, low_m, low_e): (f64, f64, f64) = (0.0, 0.0, 0.0)
+        for i in samples_of(l.from)..std.num.min(samples_of(l.to), s.voice.len() / 2) {
+            let v = speech_band(s.voice, i, mut low_v)
+            let r = speech_band(s.music, i, mut low_m) + speech_band(s.effects, i, mut low_e)
+            voice += v * v
+            rest += r * r
+        }
+        let margin = 10.0 * std.f64.log10((voice + 0.000_000_1) / (rest + 0.000_000_1))
+        if margin < CLEAR_MARGIN_DB { out.push(Buried { at: l.from, text: l.text.clone(), margin_db: margin }) }
+    }
+    out
+}
+
+pub fn mouth_openness(track: audio.Buffer, fps: u64) -> Vec<f64> {
+    let step = track.sample_rate.to_u64() / fps
+    let levels: Vec<f64> = []
+    for start in 0..track.frames() / step {
+        let sum: f64 = 0.0
+        for i in start * step * 2..(start + 1) * step * 2 { sum += track.samples[i].to_f64() * track.samples[i].to_f64() }
+        levels.push(std.f64.sqrt(sum / (step * 2).to_f64()))
+    }
+    if levels.is_empty() { return levels }
+    let sorted = levels.clone()
+    sorted.sort()
+    let loud = std.f64.max(sorted[(sorted.len() - 1) * 92 / 100], 0.000_1)
+    for v in mut levels { v = std.f64.min(1.0, v / loud) }
+    levels
+}
+
+priv fn tone(seconds: f64, level: f32) -> audio.Buffer { audio.Buffer { sample_rate: RATE, samples: Vec.filled(samples_of(seconds) * 2, level) } }
+
+test "music dips under the voice and comes back" {
+    let sounds: Map<str, audio.Buffer> = Map.new()
+    sounds.insert("v", tone(1.0, 0.5))
+    sounds.insert("m", tone(4.0, 0.5))
+    let s = Stems.lay(Sound { voice: .Some("v"), music: .Some(Music { src: "m", db: 0.0 }) }, sounds, 4.0)
+    assert (s.music[RATE.to_u64()].to_f64() - 0.5).abs() < 0.01
+    assert (s.music[RATE.to_u64() * 4].to_f64() - 1.0).abs() < 0.01
+}
+
+test "a hit lands on its cue even when the file starts with silence" {
+    let clip = tone(0.6, 0.0)
+    for i in samples_of(0.5) * 2..clip.samples.len() { clip.samples[i] = 1.0 }
+    let sounds: Map<str, audio.Buffer> = Map.new()
+    sounds.insert("knock", move clip)
+    let s = Stems.lay(Sound { effects: [Effect { src: "knock", at: 1.0, db: 0.0 }] }, sounds, 2.0)
+    assert s.effects[samples_of(0.999) * 2] == 0.0 && s.effects[samples_of(1.001) * 2] > 0.9
+}
+
+test "a line under louder music is reported" {
+    let n = samples_of(1.0)
+    let (quiet, loud): (Vec<f32>, Vec<f32>) = ([], [])
+    for i in 0..n {
+        let v = std.f64.sin(i.to_f64() * 0.13).to_f32()
+        for _ in 0..2 {
+            quiet.push(v * 0.1)
+            loud.push(v * 0.2)
+        }
+    }
+    let line = CaptionLine { from: 0.2, to: 0.6, y: 0.0, width: 0.0, text: "cost" }
+    let found = Stems { voice: quiet.clone(), music: loud, effects: Vec.filled(n * 2, 0.0) }.buried([line])
+    assert found.len() == 1 && found[0].margin_db < -5.0
+}

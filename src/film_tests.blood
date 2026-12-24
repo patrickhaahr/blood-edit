@@ -1,0 +1,41 @@
+namespace blood_edit
+
+priv const EDIT: str = r#"{
+  "size": {"w": 320, "h": 568}, "fps": 24,
+  "picture": [{"src": "a.mp4", "to": 1}, {"src": "b.png", "hold": 1, "enter": "fade", "zoom": {"from": 1, "to": 1.1}}],
+  "graphics": [{"show": {"kind": "text", "text": "AVE 1899", "font": "FONT", "size": 40, "ink": {"outline_px": 3}}, "from": 0.2, "to": 1.8, "x": 160, "y": 120}],
+  "captions": {"words": "words.json", "font": "FONT", "size": 30, "y": [{"from": 0, "y": 440}]},
+  "sound": {"voice": "voice.wav", "effects": [{"src": "hit.wav", "at": 1.0, "db": -20}]}
+}"#
+
+test "a clip, a still, a title, captions and sound become one reviewed film" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-edit")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = ffmpeg_bytes(["-f", "lavfi", "-i", "testsrc=s=640x360:r=30:d=2", "$dir/a.mp4"])?
+        let _ = ffmpeg_bytes(["-f", "lavfi", "-i", "mandelbrot=s=600x900", "-frames:v", "1", "$dir/b.png"])?
+        let _ = ffmpeg_bytes(["-f", "lavfi", "-i", "sine=f=500:d=2", "$dir/voice.wav"])?
+        let _ = ffmpeg_bytes(["-f", "lavfi", "-i", "sine=f=900:d=0.2", "$dir/hit.wav"])?
+        std.sys.write_text("$dir/words.json", r#"{"words":[{"text":"Hello","start":0.2,"end":0.6},{"text":"there.","start":0.7,"end":1.2}]}"#)?
+        std.sys.write_text("$dir/edit.json", EDIT.replace("FONT", std.path.resolve("fixtures/DMSerifDisplay-Regular.ttf")?))?
+
+        let film = Film.open("$dir/edit.json")?
+        let (master, sound_problems) = film.sound()?
+        film.write(master, "$dir/film.mp4")?
+        let (measured, problems) = review(film, "$dir/film.mp4")?
+
+        assert measured.frames == 48
+        assert (measured.loudness + 14.0).abs() < 1.0
+        assert sound_problems.is_empty() && problems.is_empty() && film.plan_problems().is_empty()
+        assert film.subtitles is .Some(s) && s.lines()[0].text == "Hello there."
+    }
+}
+
+test "letters are kerned" {
+    provide { std.sys.Host } {
+        let face = face_of("fixtures/DMSerifDisplay-Regular.ttf")?
+        assert face.set("AV", 100.0).width < face.set("A", 100.0).width + face.set("V", 100.0).width
+        assert face.missing("Barça 日") == "日"
+    }
+}

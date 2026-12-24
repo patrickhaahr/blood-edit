@@ -1,0 +1,147 @@
+namespace blood_edit
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+pub enum Fault {
+    DuplicateEffect, EffectOffTime,
+    CaptionTooWide, CaptionOffFrame, CaptionTooFast, GraphicOffTime, GraphicOffFrame,
+    BuriedLine, WrongLength, Black, Frozen, Flash, Loudness, Peak,
+}
+
+@derive(std.Json)
+pub struct Problem { pub fault: Fault, pub at: f64, pub detail: str }
+
+priv const MARGIN_PX: f64 = 30.0
+priv const MIN_LINE_S: f64 = 0.35
+
+pub fn effect_problems(s: Sound, seconds: f64) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for i in 0..s.effects.len() {
+        let e: view Effect = s.effects[i]
+        if e.at < 0.0 || e.at >= seconds { out.push(Problem { fault: .EffectOffTime, at: e.at, detail: "${e.src} is outside the film" }) }
+        for k in 0..i {
+            let other: view Effect = s.effects[k]
+            if other.src == e.src && (other.at - e.at).abs() < 0.05 {
+                out.push(Problem { fault: .DuplicateEffect, at: e.at, detail: "${e.src} plays twice at once" })
+            }
+        }
+    }
+    out
+}
+
+pub fn caption_problems(lines: Vec<CaptionLine>, size: Size) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for l in lines {
+        if l.width > size.w.to_f64() - MARGIN_PX * 2.0 { out.push(Problem { fault: .CaptionTooWide, at: l.from, detail: "\"${l.text}\" is ${l.width.to_u64()} px wide" }) }
+        if l.y < MARGIN_PX || l.y > size.h.to_f64() - MARGIN_PX { out.push(Problem { fault: .CaptionOffFrame, at: l.from, detail: "\"${l.text}\" is at y ${l.y.to_u64()}" }) }
+        if l.to - l.from < MIN_LINE_S { out.push(Problem { fault: .CaptionTooFast, at: l.from, detail: "\"${l.text}\" is gone too soon to read" }) }
+    }
+    out
+}
+
+pub fn buried_problems(buried: Vec<Buried>) -> Vec<Problem> {
+    [Problem { fault: .BuriedLine, at: b.at, detail: "\"${b.text}\" is ${b.margin_db.round().to_i64()} dB over the music and effects" } for b in buried]
+}
+
+pub fn Film.sound(f: Film) -> (audio.Buffer, Vec<Problem>) needs { std.sys.Process, std.tasks.Tasks } fails { BadInput } {
+    let .Some(s) = f.project.sound else { return (audio.Buffer.silent(RATE, frames_of(f.seconds(), RATE.to_u64())), []) }
+    let stems = Stems.lay(s, read_sounds(sound_files(s), f.dir)?, f.seconds())
+    let problems = effect_problems(s, f.seconds())
+    if f.subtitles is .Some(t) { problems.append_move(buried_problems(stems.buried(t.lines()))) }
+    (stems.master(s.loudness, s.peak), problems)
+}
+
+pub fn Film.plan_problems(f: Film) -> Vec<Problem> {
+    let out: Vec<Problem> = if f.subtitles is .Some(s) { caption_problems(s.lines(), f.project.size) } else { [] }
+    for g in f.project.graphics {
+        if g.from >= g.to || g.to > f.seconds() + 0.001 { out.push(Problem { fault: .GraphicOffTime, at: g.from, detail: "a graphic runs ${g.from} to ${g.to} in a film of ${f.seconds()} s" }) }
+        if g.x < 0.0 || g.y < 0.0 || g.x > f.project.size.w.to_f64() || g.y > f.project.size.h.to_f64() {
+            out.push(Problem { fault: .GraphicOffFrame, at: g.from, detail: "a graphic is centred at ${g.x},${g.y}" })
+        }
+    }
+    out
+}
+
+priv const BLACK: f64 = 18.0
+priv const STILL: f64 = 0.02
+priv const FROZEN_S: f64 = 1.0
+priv const FLASH: f64 = 7.0
+priv const CALM: f64 = 2.0
+
+pub fn picture_problems(means: Vec<f64>, changes: Vec<f64>, holds: Vec<bool>, fps: u64) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    let still: u64 = 0
+    for i in 0..means.len() {
+        let at = seconds_of(i, fps)
+        if means[i] < BLACK && (i == 0 || means[i - 1] >= BLACK) { out.push(Problem { fault: .Black, at, detail: "the picture goes black" }) }
+        if i > 0 && i + 1 < means.len() {
+            let spike = (means[i] - (means[i - 1] + means[i + 1]) / 2.0).abs()
+            if spike > FLASH && (means[i - 1] - means[i + 1]).abs() < CALM { out.push(Problem { fault: .Flash, at, detail: "one frame jumps in brightness by ${spike.round()}" }) }
+        }
+        still = if i > 0 && changes[i] < STILL && !holds[i] { still + 1 } else { 0 }
+        if still == frames_of(FROZEN_S, fps) { out.push(Problem { fault: .Frozen, at: at - FROZEN_S, detail: "the picture does not move for over a second" }) }
+    }
+    out
+}
+
+@derive(std.Json, Copy)
+pub struct Measured { pub seconds: f64, pub frames: u64, pub loudness: f64, pub peak: f64 }
+
+priv const THUMB_W: u64 = 108
+priv const THUMB_H: u64 = 192
+
+pub fn measure(track: audio.Buffer, frames: u64, fps: u64) -> Measured {
+    let level = audio.measure_lufs(track.samples, track.sample_rate)
+    Measured { seconds: seconds_of(frames, fps), frames, loudness: level.integrated_lufs.to_f64(), peak: level.true_peak_dbtp.to_f64() }
+}
+
+pub fn review(f: Film, movie: str) -> (Measured, Vec<Problem>) needs { std.sys.Process } fails { BadInput, std.sys.IoError } {
+    let raw = ffmpeg_bytes(["-i", movie.clone(), "-an", "-vf", "scale=$THUMB_W:$THUMB_H:flags=area,format=gray", "-f", "rawvideo", "-"])?
+    let size = THUMB_W * THUMB_H
+    let count = raw.len() / size
+    let (means, changes): (Vec<f64>, Vec<f64>) = ([], [])
+    for i in 0..count {
+        let (sum, moved): (u64, u64) = (0, 0)
+        for k in i * size..(i + 1) * size {
+            let v = raw[k].to_u64()
+            sum += v
+            if i > 0 {
+                let old = raw[k - size].to_u64()
+                moved += if v > old { v - old } else { old - v }
+            }
+        }
+        means.push(sum.to_f64() / size.to_f64())
+        changes.push(moved.to_f64() / size.to_f64())
+    }
+    let holds: Vec<bool> = []
+    for i in 0..count { holds.push(i > 0 && i < f.timeline.frames && f.timeline.pull(i).file == f.timeline.pull(i - 1).file) }
+    let problems = picture_problems(means, changes, holds, f.project.fps)
+    if count != f.timeline.frames { problems.push(Problem { fault: .WrongLength, at: 0.0, detail: "$count frames, ${f.timeline.frames} planned" }) }
+    let measured = measure(read_audio(movie)?, count, f.project.fps)
+    if f.project.sound is .Some(s) {
+        if (measured.loudness - s.loudness).abs() > 1.0 { problems.push(Problem { fault: .Loudness, at: 0.0, detail: "${measured.loudness} LUFS, ${s.loudness} wanted" }) }
+        if measured.peak > s.peak + 0.7 { problems.push(Problem { fault: .Peak, at: 0.0, detail: "${measured.peak} dBTP, at most ${s.peak} wanted" }) }
+    }
+    (measured, problems)
+}
+
+test "the same effect twice at one moment is a fault, close repeats are not" {
+    let hit = { Effect { src: "a", at: 1.0 } }
+    let s = Sound { effects: [hit.clone(), hit, Effect { src: "a", at: 1.4 }] }
+    let found = effect_problems(s, 5.0)
+    assert found.len() == 1 && found[0].fault == .DuplicateEffect
+}
+
+test "a one frame flash is found and a cut is not" {
+    let calm: Vec<bool> = Vec.filled(6, false)
+    let moving: Vec<f64> = Vec.filled(6, 3.0)
+    let flash = picture_problems([80.0, 80.0, 95.0, 80.0, 80.0, 80.0], moving, calm, 24)
+    assert flash.len() == 1 && flash[0].fault == .Flash
+    assert picture_problems([80.0, 80.0, 120.0, 121.0, 121.0, 121.0], moving, calm, 24).is_empty()
+}
+
+test "a frozen shot is found unless it was held on purpose" {
+    let (means, changes): (Vec<f64>, Vec<f64>) = (Vec.filled(40, 90.0), Vec.filled(40, 0.0))
+    assert picture_problems(means, changes, Vec.filled(40, false), 24)[0].fault == .Frozen
+    assert picture_problems(means, changes, Vec.filled(40, true), 24).is_empty()
+}

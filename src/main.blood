@@ -1,0 +1,173 @@
+namespace blood_edit
+
+@derive(cli.Command)
+@cli.Command(name: "blood-edit", about: "Make and check a film from an edit.json file", version: "0.1.0", after_help: "Every command prints one JSON object. Exit code: 0 good, 1 problems found, 2 could not run.")
+priv enum Verb {
+    @cli.Command(help: "List the clips, caption lines and problems, without drawing")
+    Check { @cli.Command(positional: true) edit: str },
+    @cli.Command(help: "Draw one finished frame as PNG")
+    Still {
+        @cli.Command(positional: true) edit: str,
+        @cli.Command(short: "o") out: str,
+        @cli.Command(help: "Seconds into the film") at: f64,
+    },
+    @cli.Command(help: "Draw many small frames on one PNG")
+    Sheet {
+        @cli.Command(positional: true) edit: str,
+        @cli.Command(short: "o") out: str,
+        @cli.Command(help: "Seconds between pictures", default: "2") every: f64,
+        @cli.Command(help: "First second", default: "0") from: f64,
+        @cli.Command(help: "Last second", default: "100000") to: f64,
+    },
+    @cli.Command(help: "Mix and master the sound alone as WAV")
+    Sound {
+        @cli.Command(positional: true) edit: str,
+        @cli.Command(short: "o") out: str,
+    },
+    @cli.Command(help: "Make the MP4, then review it")
+    Render {
+        @cli.Command(positional: true) edit: str,
+        @cli.Command(short: "o") out: str,
+    },
+    @cli.Command(help: "Measure a finished MP4 against its edit")
+    Review {
+        @cli.Command(positional: true) edit: str,
+        @cli.Command(positional: true) movie: str,
+    },
+    @cli.Command(help: "How open a mouth is per frame of a voice recording, 0 to 1")
+    Mouth {
+        @cli.Command(positional: true) voice: str,
+        @cli.Command(help: "Values per second", default: "12") fps: u64,
+    },
+}
+
+@derive(std.Json)
+priv struct Clipping { src: str, from: f64, to: f64 }
+
+@derive(std.Json)
+priv struct Plan { ok: bool, seconds: f64, clips: Vec<Clipping>, captions: Vec<CaptionLine>, problems: Vec<Problem> }
+
+@derive(std.Json)
+priv struct Verdict { ok: bool, measured: Measured, problems: Vec<Problem> }
+
+@derive(std.Json)
+priv struct Wrote { ok: bool = true, wrote: str, columns: Option<u64> = .None, at: Vec<f64> = [] }
+
+@derive(std.Json)
+priv struct Failed { ok: bool = false, error: str }
+
+@derive(std.Json)
+priv struct Mouth { fps: u64, open: Vec<f64> }
+
+priv const COLUMNS: u64 = 8
+priv const TILE_W: u64 = 216
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    provide { std.tasks.PoolTasks } {
+        cli.run<Verb> { verb =>
+            try { perform(verb)? } catch {
+                BadInput { message } => refuse(message),
+                std.sys.IoError { kind, path } => refuse("$path: $kind"),
+            }
+        }
+    }
+}
+
+priv fn refuse(error: str) -> u8 needs { std.sys.Stdio } {
+    say(Failed { error: error.clone() }) ?? {}
+    2
+}
+
+priv fn say<T: std.Json>(x: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${std.json.encode_pretty(x)}\n")?
+}
+
+priv fn perform(verb: Verb) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { BadInput, std.sys.IoError } {
+    match verb {
+        .Check { edit } => check(Film.open(edit)?)?,
+        .Still { edit, out, at } => {
+            let film = Film.open(edit)?
+            let frame = std.num.min(frames_of(at, film.project.fps), film.timeline.frames - 1)
+            save_png(out, film.canvases([frame])?[0])?
+            say(Wrote { wrote: out.clone(), at: [seconds_of(frame, film.project.fps)] })?
+            0
+        },
+        .Sheet { edit, out, every, from, to } => sheet(Film.open(edit)?, out, every, from, to)?,
+        .Sound { edit, out } => {
+            let film = Film.open(edit)?
+            let (master, problems) = film.sound()?
+            audio.write_wav(out, master) catch { _ => fail BadInput { message: "$out cannot be written" } }
+            let ok = problems.is_empty()
+            say(Verdict { ok, measured: measure(master, film.timeline.frames, film.project.fps), problems })?
+            if ok { 0 } else { 1 }
+        },
+        .Render { edit, out } => {
+            let film = Film.open(edit)?
+            let (master, problems) = film.sound()?
+            film.write(master, out)?
+            judge(film, out, problems)?
+        },
+        .Review { edit, movie } => {
+            let film = Film.open(edit)?
+            let (_, problems) = film.sound()?
+            judge(film, movie, problems)?
+        },
+        .Mouth { voice, fps } => {
+            if fps == 0 { bad("--fps must be at least 1")? }
+            say(Mouth { fps, open: mouth_openness(read_audio(voice)?, fps) })?
+            0
+        },
+    }
+}
+
+priv fn check(film: Film) -> u8 needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { BadInput, std.sys.IoError } {
+    let fps = film.project.fps
+    let (_, problems) = film.sound()?
+    problems.append_move(film.plan_problems())
+    let clips = [Clipping { src: s.src.clone(), from: seconds_of(s.start, fps), to: seconds_of(s.start + s.files.len(), fps) } for s in film.timeline.shots]
+    let captions = if film.subtitles is .Some(s) { s.lines() } else { [] }
+    let ok = problems.is_empty()
+    say(Plan { ok, seconds: film.seconds(), clips, captions, problems })?
+    if ok { 0 } else { 1 }
+}
+
+priv fn judge(film: Film, movie: str, sound_problems: Vec<Problem>) -> u8
+    needs { std.sys.Stdio, std.sys.Process } fails { BadInput, std.sys.IoError } {
+    let (measured, problems) = review(film, movie)?
+    problems.append_move(film.plan_problems())
+    problems.append_cloned(sound_problems)
+    let ok = problems.is_empty()
+    say(Verdict { ok, measured, problems })?
+    if ok { 0 } else { 1 }
+}
+
+priv fn picture(c: svg.Canvas) -> image.Image { image.Image { w: c.width.to_u32(), h: c.height.to_u32(), pixels: c.pixels.clone() } }
+
+priv fn save_png(path: str, canvas: svg.Canvas) needs { std.sys.Fs } fails { BadInput, std.sys.IoError } {
+    let png = image.png_encode(picture(canvas)) catch { _ => fail BadInput { message: "$path cannot be encoded" } }
+    std.sys.Fs.write(path, png)?
+}
+
+priv fn sheet(film: Film, out: str, every: f64, from: f64, to: f64) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BadInput, std.sys.IoError } {
+    let (size, fps) = (film.project.size, film.project.fps)
+    let step = std.num.max(frames_of(every, fps), 1)
+    let frames: Vec<u64> = []
+    let next = frames_of(from, fps)
+    while next < film.timeline.frames && seconds_of(next, fps) <= to {
+        frames.push(next)
+        next += step
+    }
+    if frames.is_empty() { bad("no frames between $from and $to")? }
+    let tile_h = TILE_W * size.h / size.w
+    let columns = std.num.min(COLUMNS, frames.len())
+    let page = svg.canvas_try_new(columns * TILE_W, (frames.len() + columns - 1) / columns * tile_h) catch { _ => fail BadInput { message: "too many pictures for one sheet; raise --every" } }
+    for i in 0..frames.len() {
+        let tile = cover(picture(film.canvases([frames[i]])?[0]), TILE_W, tile_h) catch { _ => fail BadInput { message: "a frame cannot be made smaller" } }
+        draw_canvas(mut page, tile, svg.tf_translate((i % columns * TILE_W).to_f64(), (i / columns * tile_h).to_f64()), 1.0)
+    }
+    save_png(out, page)?
+    say(Wrote { wrote: out.clone(), columns: .Some(columns), at: [seconds_of(f, fps) for f in frames] })?
+    0
+}

@@ -1,0 +1,201 @@
+namespace blood_edit
+
+pub struct Shot {
+    pub src: str
+    pub start: u64
+    pub files: Vec<str>
+    priv zoom: Zoom
+    priv enter: Join
+    priv join: u64
+}
+
+pub struct Timeline { pub shots: Vec<Shot>, pub frames: u64 }
+
+@derive(Copy)
+priv enum Source { Folder, Movie, Still }
+
+priv const CACHE: str = ".blood-edit"
+
+pub fn local(dir: str, path: str) -> str { if std.path.is_abs(path) { path.clone() } else { std.path.join(dir, path) } }
+
+priv fn source_kind(path: str) -> Source needs { std.sys.Fs } fails { BadInput, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { bad("$path does not exist")? }
+    if std.sys.Fs.stat(path)?.kind is .Dir { return .Folder }
+    let ext = (std.path.extension(path) ?? "").lower()
+    if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" { .Still } else { .Movie }
+}
+
+priv fn folder_frames(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(folder)? {
+        let name = e.name.lower()
+        if name.ends_with(".png") || name.ends_with(".jpg") { out.push(std.path.join(folder, e.name)) }
+    }
+    out.sort()
+    out
+}
+
+priv fn part(files: Vec<str>, clip: Clip, fps: u64) -> Vec<str> {
+    let from = std.num.min(frames_of(clip.from, fps), files.len())
+    let to = if clip.to is .Some(t) { std.num.clamp(frames_of(t, fps), from, files.len()) } else { files.len() }
+    files.slice(from, to)
+}
+
+priv fn clip_files(p: Project, clip: Clip, dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { BadInput, std.sys.IoError } {
+    let path = local(dir, clip.src)
+    let files: Vec<str> = match source_kind(path)? {
+        .Still => [],
+        .Folder => part(folder_frames(path)?, clip, p.fps),
+        .Movie => {
+            let stamp = std.sys.Fs.stat(path)?.modified.ns
+            let key = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("$path $stamp ${clip.from} ${clip.to ?? 0.0} ${p.fps} ${p.size.w}x${p.size.h}")))
+            let folder = std.path.join(std.path.join(dir, CACHE), key)
+            extract_frames(path, clip, p.size, p.fps, folder)?
+            folder_frames(folder)?
+        },
+    }
+    let last = if files.is_empty() { path } else { files[files.len() - 1].clone() }
+    for _ in 0..frames_of(clip.hold, p.fps) { files.push(last.clone()) }
+    if files.is_empty() { bad("${clip.src} adds no frames: a still needs hold, a clip needs from before to")? }
+    files
+}
+
+pub fn Timeline.open(p: Project, dir: str) -> Timeline needs { std.sys.Fs, std.sys.Process } fails { BadInput, std.sys.IoError } {
+    let shots: Vec<Shot> = []
+    let start: u64 = 0
+    for clip in p.picture {
+        let files = clip_files(p, clip, dir)?
+        let count = files.len()
+        let join = if clip.enter is .Cut || shots.is_empty() { 0 } else { std.num.min(frames_of(clip.enter_s, p.fps), count) }
+        shots.push(Shot { src: clip.src.clone(), start, files, zoom: clip.zoom, enter: clip.enter, join })
+        start += count
+    }
+    Timeline { shots, frames: start }
+}
+
+pub struct Pull { pub shot: u64, pub local: u64, pub file: str, pub before: Option<str> }
+
+pub fn Timeline.pull(t: Timeline, frame: u64) -> Pull {
+    let shot: u64 = 0
+    while shot + 1 < t.shots.len() && t.shots[shot + 1].start <= frame { shot += 1 }
+    let s: view Shot = t.shots[shot]
+    let local = frame - s.start
+    let before: Option<str> = if local < s.join {
+        let old: view Shot = t.shots[shot - 1]
+        .Some(old.files[old.files.len() - 1].clone())
+    } else {
+        .None
+    }
+    Pull { shot, local, file: s.files[local].clone(), before }
+}
+
+priv fn zoomed(source: svg.Canvas, size: Size, zoom: f64) -> svg.Canvas {
+    if zoom == 1.0 { return source.clone() }
+    let (w, h) = (size.w.to_f64(), size.h.to_f64())
+    let out = svg.Canvas { width: size.w, height: size.h, pixels: Vec.filled(size.w * size.h * 4, 0) }
+    let about = svg.tf_mul(svg.tf_translate(w / 2.0, h / 2.0), svg.tf_mul(svg.tf_scale(zoom, zoom), svg.tf_translate(0.0 - w / 2.0, 0.0 - h / 2.0)))
+    draw_canvas(mut out, source, about, 1.0)
+    out
+}
+
+pub fn Shot.show(s: Shot, local: u64, size: Size, now: svg.Canvas, before: Option<view svg.Canvas>) -> svg.Canvas {
+    let span = std.f64.max(1.0, (s.files.len() - 1).to_f64())
+    let fresh = zoomed(now, size, std.f64.lerp(s.zoom.from, s.zoom.to, local.to_f64() / span))
+    let .Some(old) = before else { return fresh }
+    let k = std.f64.smoothstep(0.0, 1.0, (local + 1).to_f64() / (s.join + 1).to_f64())
+    let out: svg.Canvas = old.to_owned()
+    match s.enter {
+        .Cut => return fresh,
+        .Fade => draw_canvas(mut out, fresh, svg.tf_identity(), k),
+        .Slide => {
+            let x = size.w.to_f64() * (1.0 - k)
+            draw_canvas(mut out, old, svg.tf_translate(x - size.w.to_f64(), 0.0), 1.0)
+            draw_canvas(mut out, fresh, svg.tf_translate(x, 0.0), 1.0)
+        },
+    }
+    out
+}
+
+pub struct Toner { priv luma: Vec<i32>, priv saturation: i32, priv neutral: bool }
+
+pub fn Toner.new(g: Grade) -> Toner {
+    let luma: Vec<i32> = []
+    for i in 0..256u64 {
+        let video = (16.0 + i.to_f64() * 219.0 / 255.0) / 255.0
+        let v = std.f64.clamp(g.contrast * (video - 0.5) + 0.5, 0.0, 1.0)
+        let out = std.f64.pow(v, 1.0 / g.gamma) * 255.0
+        luma.push(((out - 16.0) * 255.0 / 219.0).round().to_i32())
+    }
+    Toner { luma, saturation: (g.saturation * 256.0).round().to_i32(), neutral: g.gamma == 1.0 && g.contrast == 1.0 && g.saturation == 1.0 }
+}
+
+priv fn byte(v: i32) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
+
+@overflow(wrap)
+pub fn Toner.apply(t: Toner, mut canvas: svg.Canvas) {
+    if t.neutral { return }
+    let n = canvas.pixels.len()
+    let px = canvas.pixels.slice_mut(0, n)
+    let luma = t.luma.view_of()
+    for i in 0..n / 4 {
+        let at = i * 4
+        let (r, g, b) = (px[at].to_i32(), px[at + 1].to_i32(), px[at + 2].to_i32())
+        let y = (r * 54 + g * 183 + b * 19) >> 8
+        let lit = luma[y.to_u64() & 255]
+        px[at] = byte(lit + (((r - y) * t.saturation) >> 8))
+        px[at + 1] = byte(lit + (((g - y) * t.saturation) >> 8))
+        px[at + 2] = byte(lit + (((b - y) * t.saturation) >> 8))
+    }
+}
+
+@overflow(wrap)
+pub fn yuv420(canvas: svg.Canvas, grain: f64, seed: u64) -> Vec<u8> {
+    let (w, h) = (canvas.width, canvas.height)
+    let out: Vec<u8> = Vec.filled(w * h * 3 / 2, 0)
+    let px = canvas.pixels.view_of()
+    let span = (grain * 2.0).round().to_u32() + 1
+    let half = (span / 2).to_i32()
+    let noise = (seed + 1).to_u32() * 2_654_435_761
+    let plane = out.items.slice_mut(0, w * h * 3 / 2)
+    let (us, vs) = (w * h, w * h * 5 / 4)
+    for i in 0..w * h {
+        let at = i * 4
+        noise = noise ^ (noise << 13)
+        noise = noise ^ (noise >> 17)
+        noise = noise ^ (noise << 5)
+        let speck = (((noise & 0xFFFF) * span) >> 16).to_i32() - half
+        plane[i] = byte(((px[at].to_i32() * 11_966 + px[at + 1].to_i32() * 40_254 + px[at + 2].to_i32() * 4_064 + 1_081_344) >> 16) + speck)
+    }
+    for y in 0..h / 2 {
+        for x in 0..w / 2 {
+            let sum: [i32; 3] = [0, 0, 0]
+            for corner in 0..4u64 {
+                let at = ((y * 2 + corner / 2) * w + x * 2 + corner % 2) * 4
+                for c in 0..3u64 { sum[c] += px[at + c].to_i32() }
+            }
+            let i = y * (w / 2) + x
+            plane[us + i] = byte((sum[2] * 7_196 - sum[0] * 1_649 - sum[1] * 5_547 + 8_421_376) >> 16)
+            plane[vs + i] = byte((sum[0] * 7_196 - sum[1] * 6_536 - sum[2] * 660 + 8_421_376) >> 16)
+        }
+    }
+    out
+}
+
+test "white, black and grey land on video levels" {
+    let c = svg.canvas_try_new(2, 2)?
+    svg.canvas_clear(mut c, svg.pack_premul(svg.rgba(255, 255, 255, 255), 1.0))
+    assert yuv420(c, 0.0, 0) == [235, 235, 235, 235, 128, 128]
+    svg.canvas_clear(mut c, svg.pack_premul(svg.rgba(0, 0, 0, 255), 1.0))
+    assert yuv420(c, 0.0, 0) == [16, 16, 16, 16, 128, 128]
+}
+
+priv fn shot(files: Vec<str>, start: u64, join: u64) -> Shot {
+    Shot { src: "", start, files: files.clone(), zoom: Zoom {}, enter: if join == 0 { .Cut } else { .Fade }, join }
+}
+
+test "a joined shot borrows the last frame before it, and only while joining" {
+    let t = Timeline { shots: [shot(["a1", "a2"], 0, 0), shot(["b1", "b2"], 2, 1)], frames: 4 }
+    assert t.pull(1).file == "a2" && t.pull(1).before.is_none()
+    assert t.pull(2).file == "b1" && t.pull(2).before == .Some("a2")
+    assert t.pull(3).file == "b2" && t.pull(3).before.is_none()
+}

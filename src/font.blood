@@ -1,0 +1,312 @@
+namespace blood_edit
+
+pub struct Face {
+    priv units: f64
+    priv data: Vec<u8>
+    priv cmap: u64
+    priv loca: u64
+    priv long_loca: bool
+    priv glyf: u64
+    priv hmtx: u64
+    priv advances: u64
+    priv glyphs: u64
+    priv kerning: Vec<u64>
+}
+
+@derive(Copy)
+priv struct Knot { x: f64, y: f64, on: bool }
+
+priv const MAX_NESTING: u64 = 6
+
+priv fn be8(d: [u8], at: u64) -> u64 { if at < d.len() { d[at].to_u64() } else { 0 } }
+priv fn be16(d: [u8], at: u64) -> u64 { be8(d, at) << 8 | be8(d, at + 1) }
+priv fn be32(d: [u8], at: u64) -> u64 { be16(d, at) << 16 | be16(d, at + 2) }
+priv fn be16s(d: [u8], at: u64) -> f64 { be16(d, at).to_u16().to_i16().to_f64() }
+
+priv fn table(d: [u8], tag: str) -> u64 {
+    for i in 0..be16(d, 4) {
+        let row = 12 + i * 16
+        if be32(d, row) == be32(std.bytes.of_str(tag), 0) { return be32(d, row + 8) }
+    }
+    0
+}
+
+pub fn Face.parse(move data: Vec<u8>) -> Face fails { BadInput } {
+    let (head, hhea, maxp, cmap, loca, glyf, hmtx, gpos) = {
+        let d = data.view_of()
+        (table(d, "head"), table(d, "hhea"), table(d, "maxp"), table(d, "cmap"), table(d, "loca"), table(d, "glyf"), table(d, "hmtx"), table(d, "GPOS"))
+    }
+    if head == 0 || hhea == 0 || maxp == 0 || cmap == 0 || loca == 0 || glyf == 0 || hmtx == 0 {
+        bad("only TrueType fonts (.ttf with glyf outlines) are supported")?
+    }
+    let sub = unicode_map(data, cmap)
+    if sub == 0 { bad("the font has no Unicode character map")? }
+    Face {
+        units: be16(data, head + 18).to_f64(),
+        long_loca: be16(data, head + 50) == 1,
+        advances: be16(data, hhea + 34),
+        glyphs: be16(data, maxp + 4),
+        kerning: kerning_tables(data, gpos),
+        cmap: sub, loca, glyf, hmtx, data: move data,
+    }
+}
+
+priv fn unicode_map(d: [u8], cmap: u64) -> u64 {
+    let best: u64 = 0
+    for i in 0..be16(d, cmap + 2) {
+        let row = cmap + 4 + i * 8
+        let sub = cmap + be32(d, row + 4)
+        let unicode = be16(d, row) == 0 || be16(d, row) == 3 && (be16(d, row + 2) == 1 || be16(d, row + 2) == 10)
+        let format = be16(d, sub)
+        if unicode && format == 12 { return sub }
+        if unicode && format == 4 { best = sub }
+    }
+    best
+}
+
+priv fn Face.glyph(f: Face, c: u32) -> u64 {
+    let d = f.data.view_of()
+    let code = c.to_u64()
+    if be16(d, f.cmap) == 12 {
+        for i in 0..be32(d, f.cmap + 12) {
+            let row = f.cmap + 16 + i * 12
+            if code >= be32(d, row) && code <= be32(d, row + 4) { return be32(d, row + 8) + code - be32(d, row) }
+        }
+        return 0
+    }
+    let twice = be16(d, f.cmap + 6)
+    let ends = f.cmap + 14
+    for i in 0..twice / 2 {
+        if code > be16(d, ends + i * 2) { continue }
+        let start = be16(d, ends + twice + 2 + i * 2)
+        if code < start { return 0 }
+        let delta = be16(d, ends + twice * 2 + 2 + i * 2)
+        let hop = ends + twice * 3 + 2 + i * 2
+        let offset = be16(d, hop)
+        let raw = if offset == 0 { code } else { be16(d, hop + offset + (code - start) * 2) }
+        return if offset != 0 && raw == 0 { 0 } else { (raw + delta) % 65_536 }
+    }
+    0
+}
+
+priv fn Face.advance(f: Face, glyph: u64) -> f64 {
+    let row = if glyph < f.advances { glyph } else { f.advances - 1 }
+    be16(f.data, f.hmtx + row * 4).to_f64()
+}
+
+priv fn Face.place(f: Face, glyph: u64, tf: svg.Transform, depth: u64, mut out: svg.PathBuf) {
+    if glyph >= f.glyphs || depth > MAX_NESTING { return }
+    let d = f.data.view_of()
+    let (at, end) = if f.long_loca {
+        (be32(d, f.loca + glyph * 4), be32(d, f.loca + glyph * 4 + 4))
+    } else {
+        (be16(d, f.loca + glyph * 2) * 2, be16(d, f.loca + glyph * 2 + 2) * 2)
+    }
+    if end <= at { return }
+    let contours = be16(d, f.glyf + at)
+    if contours < 32_768 { simple_glyph(d, f.glyf + at + 10, contours, tf, mut out) } else { f.composite_glyph(f.glyf + at + 10, tf, depth, mut out) }
+}
+
+priv fn Face.composite_glyph(f: Face, start: u64, tf: svg.Transform, depth: u64, mut out: svg.PathBuf) {
+    let d = f.data.view_of()
+    let at = start
+    loop {
+        let flags = be16(d, at)
+        let part = be16(d, at + 2)
+        at += 4
+        let wide = flags & 1 != 0
+        let (dx, dy): (f64, f64) = if flags & 2 == 0 {
+            (0.0, 0.0)
+        } else if wide {
+            (be16s(d, at), be16s(d, at + 2))
+        } else {
+            (be8(d, at).to_u8().to_i8().to_f64(), be8(d, at + 1).to_u8().to_i8().to_f64())
+        }
+        at += if wide { 4 } else { 2 }
+        let m = svg.Transform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: dx, f: dy }
+        if flags & 8 != 0 {
+            let s = be16s(d, at) / 16_384.0
+            m = svg.Transform { a: s, d: s, ..m }
+            at += 2
+        } else if flags & 64 != 0 {
+            m = svg.Transform { a: be16s(d, at) / 16_384.0, d: be16s(d, at + 2) / 16_384.0, ..m }
+            at += 4
+        } else if flags & 128 != 0 {
+            m = svg.Transform {
+                a: be16s(d, at) / 16_384.0, b: be16s(d, at + 2) / 16_384.0,
+                c: be16s(d, at + 4) / 16_384.0, d: be16s(d, at + 6) / 16_384.0, ..m
+            }
+            at += 8
+        }
+        f.place(part, svg.tf_mul(tf, m), depth + 1, mut out)
+        if flags & 32 == 0 { return }
+    }
+}
+
+priv fn simple_glyph(d: [u8], start: u64, contours: u64, tf: svg.Transform, mut out: svg.PathBuf) {
+    if contours == 0 { return }
+    let count = be16(d, start + (contours - 1) * 2) + 1
+    let at = start + contours * 2
+    at += 2 + be16(d, at)
+    let flags: Vec<u64> = Vec.with_capacity(count)
+    while flags.len() < count {
+        let flag = be8(d, at)
+        at += 1
+        let repeat: u64 = if flag & 8 != 0 { be8(d, at) } else { 0 }
+        if flag & 8 != 0 { at += 1 }
+        for _ in 0..repeat + 1 { flags.push(flag) }
+    }
+    let xs = axis(d, mut at, flags, count, 2, 16)
+    let ys = axis(d, mut at, flags, count, 4, 32)
+    let from: u64 = 0
+    for c in 0..contours {
+        let to = be16(d, start + c * 2) + 1
+        if to > count || to <= from { return }
+        let knots: Vec<Knot> = Vec.with_capacity(to - from)
+        for i in from..to {
+            let p = tf.apply(xs[i], ys[i])
+            knots.push(Knot { x: p.x, y: 0.0 - p.y, on: flags[i] & 1 != 0 })
+        }
+        trace(knots, mut out)
+        from = to
+    }
+}
+
+priv fn axis(d: [u8], mut at: u64, flags: Vec<u64>, count: u64, short: u64, same: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(count)
+    let v: f64 = 0.0
+    for i in 0..count {
+        let flag = flags[i]
+        if flag & short != 0 {
+            let step = be8(d, at).to_f64()
+            v += if flag & same != 0 { step } else { 0.0 - step }
+            at += 1
+        } else if flag & same == 0 {
+            v += be16s(d, at)
+            at += 2
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn midpoint(a: Knot, b: Knot) -> Knot { Knot { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, on: true } }
+
+priv fn trace(knots: Vec<Knot>, mut out: svg.PathBuf) {
+    let n = knots.len()
+    let first = knots.find_index({ k => k.on }) ?? 0
+    let head = knots[first]
+    let start = if head.on { head } else { midpoint(head, knots[(first + n - 1) % n]) }
+    out.move_to(start.x, start.y)
+    let bend: Option<Knot> = if head.on { .None } else { .Some(head) }
+    for step in 1..n {
+        let k = knots[(first + step) % n]
+        if bend is .Some(c) {
+            let end = if k.on { k } else { midpoint(c, k) }
+            out.quad_to(c.x, c.y, end.x, end.y)
+        } else if k.on {
+            out.line_to(k.x, k.y)
+        }
+        bend = if k.on { .None } else { .Some(k) }
+    }
+    if bend is .Some(c) { out.quad_to(c.x, c.y, start.x, start.y) }
+    out.close()
+}
+
+priv fn kerning_tables(d: [u8], gpos: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if gpos == 0 { return out }
+    let features = gpos + be16(d, gpos + 6)
+    let lookups = gpos + be16(d, gpos + 8)
+    let wanted: Set<u64> = Set.new()
+    for i in 0..be16(d, features) {
+        let row = features + 2 + i * 6
+        if be32(d, row) != be32(b"kern", 0) { continue }
+        let feature = features + be16(d, row + 4)
+        for k in 0..be16(d, feature + 2) { let _ = wanted.insert(be16(d, feature + 4 + k * 2)) }
+    }
+    for index in wanted.items_view() {
+        let lookup = lookups + be16(d, lookups + 2 + index * 2)
+        for s in 0..be16(d, lookup + 4) {
+            let sub = lookup + be16(d, lookup + 6 + s * 2)
+            let kind = be16(d, lookup)
+            if kind == 9 && be16(d, sub + 2) == 2 { out.push(sub + be32(d, sub + 4)) }
+            if kind == 2 { out.push(sub) }
+        }
+    }
+    out
+}
+
+priv fn covered(d: [u8], cov: u64, glyph: u64) -> Option<u64> {
+    let ranged = be16(d, cov) == 2
+    let lo: u64 = 0
+    let hi = be16(d, cov + 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = cov + 4 + mid * if ranged { 6 } else { 2 }
+        let first = be16(d, row)
+        let last = if ranged { be16(d, row + 2) } else { first }
+        if glyph < first { hi = mid } else if glyph > last { lo = mid + 1 } else {
+            return .Some(if ranged { be16(d, row + 4) + glyph - first } else { mid })
+        }
+    }
+    .None
+}
+
+priv fn class_of(d: [u8], classes: u64, glyph: u64) -> u64 {
+    if be16(d, classes) == 1 {
+        let start = be16(d, classes + 2)
+        return if glyph >= start && glyph - start < be16(d, classes + 4) { be16(d, classes + 6 + (glyph - start) * 2) } else { 0 }
+    }
+    for i in 0..be16(d, classes + 2) {
+        let row = classes + 4 + i * 6
+        if glyph >= be16(d, row) && glyph <= be16(d, row + 2) { return be16(d, row + 4) }
+    }
+    0
+}
+
+priv fn value_bytes(format: u64) -> u64 { format.popcount() * 2 }
+
+priv fn Face.kern(f: Face, left: u64, right: u64) -> f64 {
+    let d = f.data.view_of()
+    for sub in f.kerning {
+        let .Some(index) = covered(d, sub + be16(d, sub + 2), left) else { continue }
+        let (one, two) = (be16(d, sub + 4), be16(d, sub + 6))
+        let step = value_bytes(one) + value_bytes(two)
+        let advance = value_bytes(one & 3)
+        if be16(d, sub) == 1 {
+            let set = sub + be16(d, sub + 10 + index * 2)
+            for i in 0..be16(d, set) {
+                let row = set + 2 + i * (2 + step)
+                if be16(d, row) == right { return if one & 4 != 0 { be16s(d, row + 2 + advance) } else { 0.0 } }
+            }
+        } else {
+            let row = class_of(d, sub + be16(d, sub + 8), left) * be16(d, sub + 14) + class_of(d, sub + be16(d, sub + 10), right)
+            return if one & 4 != 0 { be16s(d, sub + 16 + row * step + advance) } else { 0.0 }
+        }
+    }
+    0.0
+}
+
+pub struct Run { pub path: svg.PathBuf, pub width: f64 }
+
+pub fn Face.set(f: Face, text: str, size: f64) -> Run {
+    let scale = size / f.units
+    let path = svg.path_buf_new(256)
+    let x: f64 = 0.0
+    let last: Option<u64> = .None
+    for c in text.chars() {
+        let glyph = f.glyph(c)
+        if last is .Some(l) { x += f.kern(l, glyph) }
+        f.place(glyph, svg.Transform { a: scale, b: 0.0, c: 0.0, d: scale, e: x * scale, f: 0.0 }, 0, mut path)
+        x += f.advance(glyph)
+        last = .Some(glyph)
+    }
+    Run { path, width: x * scale }
+}
+
+pub fn Face.missing(f: Face, text: str) -> str {
+    let out = ""
+    for c in text.chars() { if c > 32 && f.glyph(c) == 0 { std.text.push_scalar(mut out, c) } }
+    out
+}

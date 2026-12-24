@@ -1,0 +1,212 @@
+namespace blood_edit
+
+@derive(std.Json, Eq)
+pub struct Word { pub text: str, pub start: f64, pub end: f64 }
+
+@derive(std.Json)
+priv struct Transcript { words: Vec<Word> }
+
+pub struct Line { pub words: Vec<Word>, pub from: f64, pub to: f64 }
+
+priv const PAUSE: f64 = 0.45
+priv const LINGER: f64 = 0.5
+priv const LAST_LINGER: f64 = 0.9
+
+pub fn spoken_words(json: str) -> Vec<Word> fails { BadInput } {
+    let all = try { std.json.decode<Transcript>(json)?.words } catch { e => fail BadInput { message: "word timings: ${e.format_in(std.bytes.of_str(json))}" } }
+    let out: Vec<Word> = []
+    let direction = false
+    for w in move all {
+        direction = direction || w.text.starts_with("[")
+        let ends = w.text.ends_with("]")
+        if !direction && !w.text.trim().is_empty() { out.push(move w) }
+        if ends { direction = false }
+    }
+    out
+}
+
+priv fn bare(text: str) -> str {
+    let out = ""
+    for c in text.lower().chars() {
+        let kept = c >= 128 || c == '-' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z'
+        if kept { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+priv fn is_stop(b: u8) -> bool { b == '.' || b == ',' || b == '!' || b == '?' }
+
+priv fn closing(text: str) -> str {
+    let n = text.len()
+    let from = n
+    while from > 0 && is_stop(text.byte(from - 1)) { from -= 1 }
+    text[from..n]
+}
+
+pub fn rewritten(words: Vec<Word>, rules: Vec<Rewrite>) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let taken: u64 = 1
+        let text = words[i].text.clone()
+        for rule in rules {
+            let phrase = std.text.split_whitespace(rule.spoken.lower())
+            let n = phrase.len()
+            if n > 0 && i + n <= words.len() && says(words, i, phrase) {
+                taken = n
+                text = "${rule.written}${closing(words[i + n - 1].text)}"
+                break
+            }
+        }
+        out.push(Word { text, start: words[i].start, end: words[i + taken - 1].end })
+        i += taken
+    }
+    out
+}
+
+priv fn says(words: Vec<Word>, at: u64, phrase: Vec<str>) -> bool {
+    for k in 0..phrase.len() { if bare(words[at + k].text) != phrase[k] { return false } }
+    true
+}
+
+priv fn length(words: [Word]) -> u64 {
+    let n: u64 = 0
+    for w in words {
+        n += 1
+        for _ in w.text.chars() { n += 1 }
+    }
+    n
+}
+
+priv fn ends_clause(text: str) -> bool {
+    let t = if text.ends_with("\"") { text[0..text.len() - 1] } else { text[0..text.len()] }
+    !t.is_empty() && (is_stop(t.byte(t.len() - 1)) || t.ends_with(":"))
+}
+
+pub fn lines_of(words: Vec<Word>, line_chars: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let from: u64 = 0
+    for i in 0..words.len() {
+        let ends = i + 1 == words.len() || ends_clause(words[i].text) || words[i + 1].start - words[i].end > PAUSE
+        if ends {
+            balance(words.view_of()[from..i + 1], line_chars, mut out)
+            from = i + 1
+        }
+    }
+    for i in 0..out.len() {
+        let done = out[i].to
+        out[i].to = if i + 1 < out.len() { std.f64.min(out[i + 1].from, done + LINGER) } else { done + LAST_LINGER }
+    }
+    out
+}
+
+priv fn balance(clause: [Word], line_chars: u64, mut out: Vec<Line>) {
+    let total = length(clause)
+    let count = (total + line_chars - 1) / line_chars
+    let from: u64 = 0
+    let done: u64 = 0
+    for i in 0..clause.len() {
+        let share = total.to_f64() * (done + 1).to_f64() / count.to_f64() - 2.0
+        if length(clause[0..i + 1]).to_f64() >= share || i + 1 == clause.len() {
+            let words: Vec<Word> = []
+            for w in clause[from..i + 1] { words.push(w.clone()) }
+            out.push(Line { from: clause[from].start, to: clause[i].end, words })
+            from = i + 1
+            done += 1
+        }
+    }
+}
+
+priv struct Cue { line: Line, letters: Vec<Letters>, y: f64, width: f64 }
+
+pub struct Subtitles { priv cues: Vec<Cue>, priv space: f64, priv size: f64 }
+
+pub fn Subtitles.new(c: Captions, face: Face, transcript: str) -> Subtitles fails { BadInput } {
+    let words = rewritten(spoken_words(transcript)?, c.rewrite)
+    let bright = Ink { fill: c.highlight_fill.clone(), ..c.ink.clone() }
+    let space = face.set(" ", c.size).width
+    let cues: Vec<Cue> = []
+    for line in move lines_of(words, std.num.max(c.line_chars, 1)) {
+        let letters: Vec<Letters> = []
+        let width: f64 = 0.0
+        for w in line.words {
+            let ink = if c.highlight.contains(bare(w.text)) { bright } else { c.ink }
+            let l = Letters.new(face, w.text, c.size, ink)?
+            width += l.width + if letters.is_empty() { 0.0 } else { space }
+            letters.push(l)
+        }
+        cues.push(Cue { y: height_at(c.y, line.from)?, line, letters, width })
+    }
+    Subtitles { cues, space, size: c.size }
+}
+
+priv fn height_at(track: Vec<Height>, t: f64) -> f64 fails { BadInput } {
+    let y: Option<f64> = .None
+    for h in track { if t >= h.from { y = .Some(h.y) } }
+    let .Some(found) = y else { fail BadInput { message: "captions.y must start at 0" } }
+    found
+}
+
+priv fn pop(age: f64) -> f64 {
+    if age < 0.09 { std.f64.lerp(0.82, 1.08, age / 0.09) } else if age < 0.17 { std.f64.lerp(1.08, 1.0, (age - 0.09) / 0.08) } else { 1.0 }
+}
+
+pub fn Subtitles.draw(s: Subtitles, mut canvas: svg.Canvas, t: f64, mut sc: svg.RasterScratch) {
+    for cue in s.cues {
+        if t < cue.line.from || t >= cue.line.to { continue }
+        let x = (canvas.width.to_f64() - cue.width) / 2.0
+        let baseline = cue.y + s.size * 0.35
+        for i in 0..cue.letters.len() {
+            let l: view Letters = cue.letters[i]
+            let age = t - cue.line.words[i].start
+            if age >= 0.0 {
+                let k = pop(age)
+                let middle = svg.tf_translate(x + l.width / 2.0, cue.y)
+                let own = svg.tf_translate(0.0 - l.width / 2.0, baseline - cue.y)
+                l.draw(mut canvas, svg.tf_mul(middle, svg.tf_mul(svg.tf_scale(k, k), own)), 1.0, mut sc)
+            }
+            x += l.width + s.space
+        }
+    }
+}
+
+pub fn Subtitles.lines(s: Subtitles) -> Vec<CaptionLine> {
+    let out: Vec<CaptionLine> = []
+    for cue in s.cues {
+        let texts: Vec<str> = []
+        for w in cue.line.words { texts.push(w.text.clone()) }
+        out.push(CaptionLine { from: cue.line.from, to: cue.line.to, text: std.text.join(texts, " "), width: cue.width.round(), y: cue.y })
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct CaptionLine { pub from: f64, pub to: f64, pub y: f64, pub width: f64, pub text: str }
+
+priv fn timed(texts: Vec<str>) -> Vec<Word> {
+    let out: Vec<Word> = []
+    for i in 0..texts.len() { out.push(Word { text: texts[i].clone(), start: i.to_f64(), end: i.to_f64() + 0.9 }) }
+    out
+}
+
+test "stage directions are never captioned" {
+    let words = spoken_words(r#"{"words":[{"text":"[warm,","start":0,"end":1},{"text":"slow]","start":1,"end":2},{"text":"Hello","start":2,"end":3}]}"#)?
+    assert words.len() == 1 && words[0].text == "Hello"
+}
+
+test "a spoken year becomes digits and keeps its full stop" {
+    let words = rewritten(timed(["In", "Eighteen", "ninety-nine."]), [Rewrite { spoken: "eighteen ninety-nine", written: "1899" }])
+    assert words.len() == 2
+    assert words[1] == Word { text: "1899.", start: 1.0, end: 2.9 }
+}
+
+test "clauses split at punctuation and long ones are balanced" {
+    let lines = lines_of(timed(["He", "came.", "Nobody", "wanted", "to", "play", "football", "here"]), 21)
+    assert lines.len() == 3
+    assert lines[0].words.len() == 2 && lines[1].words.len() == 3
+}
+
+test "a line leaves when the next one arrives" {
+    let lines = lines_of(timed(["One.", "Two."]), 21)
+    assert lines[0].to == 1.0 && lines[1].to == 2.8
+}

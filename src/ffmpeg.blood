@@ -1,0 +1,52 @@
+namespace blood_edit
+
+pub const RATE: u32 = 48_000
+
+priv const AUDIO_LIMIT: u64 = 4_000_000_000
+priv const NEVER: u64 = 0
+
+pub fn ffmpeg_command(args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("ffmpeg")
+    for a in ["-v", "error", "-nostdin", "-y"] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, NEVER)
+    cmd
+}
+
+pub fn ffmpeg_bytes(args: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { BadInput, std.sys.IoError } {
+    let out = std.sys.run_bytes(ffmpeg_command(args), AUDIO_LIMIT)?
+    if !(out.status is .Code(0)) { bad("ffmpeg: ${std.text.from_utf8_lossy(out.stderr).trim()}")? }
+    out.stdout
+}
+
+pub fn read_audio(path: str) -> audio.Buffer needs { std.sys.Process } fails { BadInput, std.sys.IoError } {
+    let raw = ffmpeg_bytes(["-i", path.clone(), "-vn", "-ac", "2", "-ar", "$RATE", "-f", "f32le", "-"])?
+    let bytes = raw.view_of()
+    let samples: Vec<f32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { samples.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))) }
+    if samples.is_empty() { bad("$path has no sound")? }
+    audio.Buffer { sample_rate: RATE, samples }
+}
+
+pub fn extract_frames(movie: str, clip: Clip, size: Size, fps: u64, into: str)
+    needs { std.sys.Process, std.sys.Fs } fails { BadInput, std.sys.IoError } {
+    if std.sys.Fs.exists(into)? { return }
+    let partial = "$into.partial"
+    if std.sys.Fs.exists(partial)? { std.sys.Fs.remove_tree(partial)? }
+    std.sys.Fs.make_dir_all(partial)?
+    let args: Vec<str> = ["-ss", "${clip.from}"]
+    if clip.to is .Some(to) { args.append_move(["-to", "$to"]) }
+    let filter = "fps=$fps,scale=${size.w}:${size.h}:force_original_aspect_ratio=increase:flags=lanczos,crop=${size.w}:${size.h}"
+    args.append_move(["-i", movie.clone(), "-vf", filter, "-compression_level", "1", std.path.join(partial, "frame_%06d.png")])
+    let _ = ffmpeg_bytes(args)?
+    std.sys.Fs.rename(partial, into)?
+}
+
+pub fn encoder(size: Size, fps: u64, sound: str, out: str) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = ffmpeg_command([
+        "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", "${size.w}x${size.h}", "-r", "$fps", "-color_range", "tv", "-colorspace", "bt709", "-i", "pipe:0",
+        "-i", sound.clone(), "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "slow", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", out.clone(),
+    ])
+    std.sys.spawn_stdin(cmd)?
+}

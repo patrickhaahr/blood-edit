@@ -1,0 +1,6 @@
+.devenv/
+.devenv.flake.nix
+.direnv/
+.blood/
+out/
+.pre-commit-config.yaml
